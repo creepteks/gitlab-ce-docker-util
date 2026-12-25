@@ -1,9 +1,27 @@
 name: gitlab
 
+# Docker's json-file log has no size limit by default, and the GitLab image
+# copies all of its logs to it. Capped here at 5 x 50 MB per container.
+x-logging: &bounded-logs
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   caddy:
-    image: caddy:2
+    # Pinned to an exact release and digest: Caddy changes only when you edit this
+    # line and run sudo ./install.sh, with or without --redeploy (it pulls the image,
+    # validates the Caddyfile with it first and probes HTTPS afterwards).
+    # A changed Caddyfile takes effect when the Caddy container is created anew or
+    # restarted: sudo ./install.sh --redeploy validates it first and then creates
+    # Caddy anew (restore.sh does the same at its end); `sudo docker compose
+    # restart caddy` reads it without validating it. A plain sudo ./install.sh
+    # does not apply it.
+    # Nothing updates it automatically.
+    image: caddy:2.11.9@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
+    logging: *bounded-logs
     ports:
       - "80:80"
       - "443:443"
@@ -13,10 +31,19 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      # Certificates + ACME account. Bind-mounted next to GitLab data so they are
-      # backed up with it and survive `docker compose down -v`.
-      - ${GITLAB_HOME:?set GITLAB_HOME in .env}/caddy/data:/data
-      - ${GITLAB_HOME:?set GITLAB_HOME in .env}/caddy/config:/config
+      # Certificates + ACME account, bind-mounted next to the GitLab data so they
+      # survive `docker compose down -v`. They are NOT part of a backup bundle; on a
+      # new server Caddy simply obtains a new certificate.
+      - type: bind
+        source: ${GITLAB_HOME:?set GITLAB_HOME in .env}/caddy/data
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GITLAB_HOME:?set GITLAB_HOME in .env}/caddy/config
+        target: /config
+        bind:
+          create_host_path: false
     networks:
       gitlab_net:
         ipv4_address: 172.30.0.2
@@ -25,10 +52,15 @@ services:
 
   gitlab:
     image: gitlab/gitlab-ce:${GITLAB_VERSION:?set GITLAB_VERSION in .env}
-    # Never pull implicitly on `up`; only upgrade.sh changes the version.
-    pull_policy: missing
-    restart: unless-stopped
+    # Compose never downloads this image: `docker compose up` fails if the tag in
+    # .env is not on this machine already. install.sh, upgrade.sh and restore.sh
+    # pull the version they are about to start, after their own checks.
+    pull_policy: never
+    # restore.sh sets GITLAB_RESTART_POLICY=no until the restore is verified, so a
+    # reboot in the middle does not bring a half-restored GitLab back up.
+    restart: ${GITLAB_RESTART_POLICY:-unless-stopped}
     hostname: ${GITLAB_DOMAIN}
+    logging: *bounded-logs
     shm_size: 256m
     # Docker's default 10s stop timeout SIGKILLs PostgreSQL mid-write.
     # gitlab-ctl stop needs time to flush and shut down cleanly.
@@ -37,6 +69,7 @@ services:
       TZ: ${TZ:-UTC}
       # Applied on every container start (gitlab-ctl reconfigure). This is the
       # single source of truth for GitLab settings; leave /etc/gitlab/gitlab.rb unchanged.
+      # After editing, apply with: sudo ./install.sh --redeploy
       GITLAB_OMNIBUS_CONFIG: |
         external_url 'https://${GITLAB_DOMAIN}'
 
@@ -48,31 +81,50 @@ services:
           "X-Forwarded-Proto" => "https",
           "X-Forwarded-Ssl"   => "on"
         }
-        # Trust Caddy so GitLab logs and rate-limits use the real client IP.
-        nginx['real_ip_trusted_addresses'] = ['172.30.0.0/24']
+        # Trust X-Forwarded-For only from Caddy's fixed address (see networks below),
+        # so GitLab logs and rate-limits use the real client IP.
+        nginx['real_ip_trusted_addresses'] = ['172.30.0.2']
         nginx['real_ip_header'] = 'X-Forwarded-For'
         nginx['real_ip_recursive'] = 'on'
-        gitlab_rails['trusted_proxies'] = ['172.30.0.0/24']
+        gitlab_rails['trusted_proxies'] = ['172.30.0.2']
 
         # Clone URLs show the SSH port that is published on the host.
         gitlab_rails['gitlab_shell_ssh_port'] = ${GITLAB_SSH_PORT:-2222}
 
         # Backup archives are moved into bundles by backup.sh/upgrade.sh, which do
-        # their own retention. 0 = GitLab never deletes archives on its own.
+        # their own retention (and remove archives left behind by a killed run).
+        # 0 = GitLab never deletes archives on its own.
         gitlab_rails['backup_keep_time'] = 0
 
         # Optional, on small servers (<8 GB RAM) uncomment to save memory:
         # prometheus_monitoring['enable'] = false
         # puma['worker_processes'] = 2
         # sidekiq['concurrency'] = 10
+    # restore.sh sets GITLAB_SSH_PUBLISH=127.0.0.1:<port> while it works, so git
+    # over SSH is not reachable from outside until the restore is verified.
     ports:
-      - "${GITLAB_SSH_PORT:-2222}:22"
-    # Bind mounts (not named volumes): `docker compose down -v` cannot delete them,
-    # and a missing/mistyped GITLAB_HOME stops compose instead of starting empty.
+      - "${GITLAB_SSH_PUBLISH:-${GITLAB_SSH_PORT:-2222}}:22"
+    # Bind mounts (not named volumes): `docker compose down -v` cannot delete them.
+    # create_host_path: false makes Docker refuse to start when a directory does
+    # not exist (mistyped GITLAB_HOME, data disk not mounted) instead of creating
+    # it and booting an empty GitLab. The directories are created by install.sh
+    # (only for --fresh, --restore, or when it found existing data) and restore.sh.
     volumes:
-      - ${GITLAB_HOME:?set GITLAB_HOME in .env}/config:/etc/gitlab
-      - ${GITLAB_HOME:?set GITLAB_HOME in .env}/logs:/var/log/gitlab
-      - ${GITLAB_HOME:?set GITLAB_HOME in .env}/data:/var/opt/gitlab
+      - type: bind
+        source: ${GITLAB_HOME:?set GITLAB_HOME in .env}/config
+        target: /etc/gitlab
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GITLAB_HOME:?set GITLAB_HOME in .env}/logs
+        target: /var/log/gitlab
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${GITLAB_HOME:?set GITLAB_HOME in .env}/data
+        target: /var/opt/gitlab
+        bind:
+          create_host_path: false
     networks:
       gitlab_net:
         ipv4_address: 172.30.0.10
