@@ -36,6 +36,8 @@ Internet ──443/80──► Caddy (Let's Encrypt, auto-renew) ──http─�
 | `notify.sh` | Reports failures: journal, `/var/log/gitlab-maint-alerts.log`, logged-in terminals, and `ALERT_URL` if set |
 | `lib.sh` | Shared checks and helpers used by the four main scripts |
 
+What each script does, step by step, with its options, the files it touches and what happens when a step fails: [docs/SCRIPTS.md](docs/SCRIPTS.md).
+
 ## Prerequisites
 
 - Ubuntu 22.04 or 24.04 (`install.sh` warns on other releases). **At least 4 vCPU and 8 GB RAM** recommended. 4 GB works if you uncomment the three memory settings at the end of `GITLAB_OMNIBUS_CONFIG` in `docker-compose.yml`. SSD storage.
